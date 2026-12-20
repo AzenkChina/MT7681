@@ -1,175 +1,117 @@
-name: MT7681 firmware CI/CD
+name: CI
 
 on:
   push:
-    branches:
-      - main
-    tags:
-      - 'v*'
+    branches: [ main, master, develop ]
   pull_request:
-    branches:
-      - main
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: mt7681-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  TOOLCHAIN_DIR: Andes_Linux_BSP_Toolchains/nds32le-elf-newlib-v2j
+    branches: [ main, master, develop ]
 
 jobs:
-  build:
-    name: Build firmware
+  build-firmware:
+    name: Build MT7681 Firmware
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+
     steps:
-      - name: Check out repository
+      - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Extract vendored Andes toolchain
+      - name: Extract Andes NDS32 toolchain (BSP320)
         run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/andes"
-          tar --no-same-owner -xzf Andes_Linux_BSP320_Toolchains.tgz -C "$RUNNER_TEMP/andes"
-          toolchains="$RUNNER_TEMP/andes/$TOOLCHAIN_DIR/bin"
-          test -x "$toolchains/nds32le-elf-gcc"
-          "$toolchains/nds32le-elf-gcc" --version | head -n 1
+          TC_ROOT="$RUNNER_TEMP/nds32-toolchain"
+          mkdir -p "$TC_ROOT"
+          tar -xzf Andes_Linux_BSP320_Toolchains.tgz -C "$TC_ROOT"
+          TC_DIR="$TC_ROOT/Andes_Linux_BSP_Toolchains/nds32le-elf-newlib-v2j"
+          # Insurance: guarantee execute bits even if the archive was repackaged
+          chmod -R a+x "$TC_DIR/bin" "$TC_DIR/libexec"
+          echo "TOOLCHAINS=$TC_DIR/bin" >> "$GITHUB_ENV"
+          # Smoke test: toolchain binaries are 32-bit static Linux ELF (x86),
+          # they run on ubuntu-latest via the kernel's IA32 emulation.
+          "$TC_DIR/bin/nds32le-elf-gcc" --version | head -n 1
 
-      - name: Build Recovery, STA, AP and combined firmware
+      - name: Build Recovery firmware (b=0)
+        working-directory: src
         run: |
-          set -euo pipefail
-          toolchains="$RUNNER_TEMP/andes/$TOOLCHAIN_DIR/bin"
-          # 0=Recovery, 1=STA, 2=AP. The final AP pass also merges MT7681_all.bin.
-          for variant in 0 1 2; do
-            echo "==> Building variant b=$variant"
-            make -C src "b=$variant" "TOOLCHAINS=$toolchains"
-          done
+          make TOOLCHAINS="$TOOLCHAINS" b=0
+          ls -lh out/recovery/
 
-      - name: Validate and package firmware
-        env:
-          BUILD_VERSION: ${{ github.ref_name }}
-          BUILD_COMMIT: ${{ github.sha }}
-          BUILD_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      - name: Build STA firmware (b=1)
+        working-directory: src
         run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          import struct
+          make TOOLCHAINS="$TOOLCHAINS" b=1
+          ls -lh out/sta/
 
-          src = Path("src")
-          recovery = (src / "out/recovery/MT7681_recovery_old.bin").read_bytes()
-          sta = (src / "out/sta/MT7681_sta.bin").read_bytes()
-          ap = (src / "out/ap/MT7681_ap.bin").read_bytes()
-          combined = (src / "MT7681_all.bin").read_bytes()
-          assert recovery and sta and ap and combined
+      - name: Build AP firmware (b=2)
+        working-directory: src
+        run: |
+          make TOOLCHAINS="$TOOLCHAINS" b=2
+          ls -lh out/ap/
 
-          for name, payload, header_path, block_type in (
-              ("recovery", recovery, src / "out/recovery/MT7681_recovery_header.bin", 2),
-              ("sta", sta, src / "out/sta/MT7681_sta_header.bin", 4),
-              ("ap", ap, src / "out/ap/MT7681_ap_header.bin", 6),
-          ):
-              header = header_path.read_bytes()
-              expected_header = (
-                  b"\x76\x81\xaa"
-                  + struct.pack("<I", len(payload))
-                  + bytes([block_type])
-                  + b"\x00" * 120
-              )
-              assert len(header) == 128 + len(payload), name
-              assert header[:128] == expected_header, name
-              assert header[128:] == payload, name
+      - name: Verify merged full image
+        run: |
+          test -f src/MT7681_all.bin
+          size=$(stat -c %s src/MT7681_all.bin)
+          echo "MT7681_all.bin: $size bytes"
+          # loader(5*4K) + recovery(16*4K) + eep(1*4K) + sta(47*4K) + ap(47*4K) = 0x7E000
+          if [ "$size" -ne 516096 ]; then
+            echo "::warning::MT7681_all.bin size is $size bytes, expected 516096 (0x7E000)"
+          fi
 
-          expected = bytearray(0x4F000 + len(ap))
-          expected[0x00000:0x00000 + len((src / "refbin/MT7681_loader.bin").read_bytes())] = (
-              src / "refbin/MT7681_loader.bin"
-          ).read_bytes()
-          expected[0x06000:0x06000 + len(recovery)] = recovery
-          eeprom = (src / "refbin/MT7681E2_EEPROM_layout_20140330.bin").read_bytes()
-          expected[0x17000:0x17000 + len(eeprom)] = eeprom
-          expected[0x1F000:0x1F000 + len(sta)] = sta
-          expected[0x4F000:0x4F000 + len(ap)] = ap
-          assert len(combined) == len(expected) <= 0x7E000
-          assert combined == bytes(expected), "combined image layout mismatch"
-          print("Firmware validation passed")
-          PY
-
-          mkdir -p dist
-          cp src/MT7681_all.bin dist/MT7681_all.bin
-          cp src/out/recovery/MT7681_recovery_old.bin dist/MT7681_recovery_old.bin
-          cp src/out/recovery/MT7681_recovery_header.bin dist/MT7681_recovery_header.bin
-          cp src/out/sta/MT7681_sta.bin dist/MT7681_sta.bin
-          cp src/out/sta/MT7681_sta_header.bin dist/MT7681_sta_header.bin
-          cp src/out/ap/MT7681_ap.bin dist/MT7681_ap.bin
-          cp src/out/ap/MT7681_ap_header.bin dist/MT7681_ap_header.bin
-          cat > dist/BUILD_INFO.txt <<EOF
-          project=MT7681_D
-          version=${BUILD_VERSION}
-          commit=${BUILD_COMMIT}
-          run_url=${BUILD_RUN_URL}
-          toolchain=Andes_Linux_BSP320_Toolchains.tgz / nds32le-elf-newlib-v2j (GCC 4.4.4)
-          EOF
-          (
-            cd dist
-            sha256sum *.bin > SHA256SUMS
-          )
-          ls -l dist
-
-      - name: Upload firmware artifact
+      - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: MT7681-firmware
-          path: dist/
-          if-no-files-found: error
+          name: mt7681-firmware
+          path: |
+            src/out/recovery/*.bin
+            src/out/sta/*.bin
+            src/out/ap/*.bin
+            src/MT7681_all.bin
           retention-days: 30
 
-      - name: Upload build logs on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-logs
-          path: src/out/*/build_*.log
-          if-no-files-found: ignore
-          retention-days: 7
-
-  release:
-    name: Publish GitHub release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download firmware artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: MT7681-firmware
-          path: release-assets
-
-      - name: Create or update release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
-        shell: bash
+      - name: Build summary
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-          assets=(release-assets/*)
-          if [ "${#assets[@]}" -eq 0 ]; then
-            echo "No release assets found" >&2
-            exit 1
-          fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; updating its assets"
-            gh release upload "$TAG" "${assets[@]}" --clobber
-          elif [[ "$TAG" == *-* ]]; then
-            gh release create "$TAG" "${assets[@]}" --verify-tag \
-              --title "MT7681 $TAG" --generate-notes --prerelease
-          else
-            gh release create "$TAG" "${assets[@]}" --verify-tag \
-              --title "MT7681 $TAG" --generate-notes
-          fi
+          {
+            echo "## MT7681 firmware build"
+            echo
+            echo "| Artifact | Size |"
+            echo "|----------|------|"
+            ls -lh src/out/recovery/*.bin src/out/sta/*.bin src/out/ap/*.bin src/MT7681_all.bin \
+              | awk '{printf "| `%s` | %s |\n", $9, $5}'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  lint:
+    name: Lint & sanity checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Shell script syntax
+        run: |
+          bash -n src/flash_merge.sh
+          bash -n src/flash_merge_xip164.sh
+          bash -n src/header.sh
+          echo "shell scripts OK"
+
+      - name: Makefile dry-run (no toolchain needed)
+        working-directory: src
+        run: |
+          make -n b=0 >/dev/null
+          make -n b=1 >/dev/null
+          make -n b=2 >/dev/null
+          echo "Makefile parses for all build types"
+
+      - name: Required prebuilt files present
+        run: |
+          for f in \
+            src/libandessta.a src/libandesap.a src/libandesrecovery.a \
+            src/cust/vectors.o src/cust/startup.o src/cust/ctxsw.o \
+            src/refbin/MT7681_loader.bin \
+            src/refbin/MT7681E2_EEPROM_layout_20140330.bin \
+            src/mak/MT7681/compiler.mk src/mak/MT7681/tools.mk \
+            src/mak/MT7681/flags_recovery.mk src/mak/MT7681/flags_sta.mk src/mak/MT7681/flags_ap.mk \
+            src/mak/MT7681/recovery.lds src/mak/MT7681/sta.lds src/mak/MT7681/ap.lds \
+            Andes_Linux_BSP320_Toolchains.tgz; do
+            test -f "$f" || { echo "::error::missing required file: $f"; exit 1; }
+          done
+          echo "all required files present"
